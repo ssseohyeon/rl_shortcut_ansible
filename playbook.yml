@@ -1,0 +1,205 @@
+---
+# 강화학습 단기과정 수업 전 설치 (강화학습_단기과정_수업전_설치안내.pdf 자동화)
+# 우분투 24.04 만 깔린 PC 에서:
+#   드라이버 확인/설치(580) → apt 패키지 → 저장소 클론 → install.sh → check_install.py 검증
+#
+# 실행:  ansible-playbook playbook.yml -K        (-K: sudo 비밀번호)
+# 이미 설치된 PC 에 다시 돌려도 안전하다 (설치 완료 상태면 설치 단계를 건너뛴다).
+
+- name: 강화학습 단기과정 설치 (rl_shortcut)
+  hosts: rl_pcs
+  vars:
+    repo_url: https://github.com/PinkWink/rl_shortcut.git
+    workspace: "{{ ansible_env.HOME }}/rl_shortcut"
+    min_driver: 580
+    min_free_gb: 30
+    # 드라이버가 없거나 580 미만이면 설치하고 재부팅한다. 수동으로 하려면 false.
+    install_nvidia_driver: true
+    # Isaac Sim 5.1 은 580 에서 검증됨 (595 는 크래시 사례 있음) → 580 으로 고정
+    nvidia_driver_package: nvidia-driver-580-open
+    # true = NVIDIA Omniverse 라이선스(EULA)에 동의하고 첫 실행 질문을 건너뛴다.
+    # 문서의 "Do you accept the EULA? → Yes" 단계와 같다. 동의하지 않으면 false 로 바꾸고
+    # 각 PC 에서 check_install.py 를 수동 실행한다.
+    accept_nvidia_eula: true
+    apt_packages:
+      - python3.11
+      - python3.11-venv
+      - python3.11-dev
+      - git
+      - cmake
+      - build-essential
+    # install.sh / check_install.py 에 넘기는 환경. conda · ROS 2 · ~/.local 이 섞이지 않게 한다.
+    course_env: >-
+      {{ {'TERM': 'xterm', 'PYTHONNOUSERSITE': '1', 'PYTHONPATH': ''}
+         | combine({'OMNI_KIT_ACCEPT_EULA': 'yes'} if accept_nvidia_eula | bool else {}) }}
+
+  tasks:
+    # ---------- 0. 준비물 확인 ----------
+    - name: 운영체제 확인 (Ubuntu 24.04)
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "Ubuntu"
+          - ansible_distribution_version == "24.04"
+        fail_msg: >-
+          이 과정은 Ubuntu 24.04 에서 검증했습니다
+          (지금: {{ ansible_distribution }} {{ ansible_distribution_version }}).
+          그래도 진행하려면 -e skip_os_check=true 를 붙이세요.
+      when: not (skip_os_check | default(false) | bool)
+
+    - name: NVIDIA 드라이버 버전 확인
+      ansible.builtin.command: nvidia-smi --query-gpu=driver_version --format=csv,noheader
+      register: smi
+      failed_when: false
+      changed_when: false
+
+    - name: 드라이버 설치 필요 여부
+      ansible.builtin.set_fact:
+        driver_ok: "{{ smi.rc == 0 and (smi.stdout_lines[0] | split('.') | first | int) >= min_driver }}"
+
+    - name: NVIDIA 드라이버 {{ min_driver }} 설치 + 재부팅
+      when: not driver_ok
+      block:
+        - name: 드라이버가 없을 때 자동 설치가 꺼져 있으면 중단
+          ansible.builtin.fail:
+            msg: >-
+              nvidia-smi 가 동작하지 않거나 드라이버가 {{ min_driver }} 미만입니다
+              (지금: {{ smi.stdout | default('없음') }}).
+              install_nvidia_driver=true 로 다시 실행하거나 수동으로 설치 후 재부팅하세요.
+          when: not (install_nvidia_driver | bool)
+
+        - name: software-properties-common 설치 (add-apt-repository)
+          become: true
+          ansible.builtin.apt:
+            name: software-properties-common
+            update_cache: true
+
+        - name: graphics-drivers PPA 추가
+          become: true
+          ansible.builtin.command: add-apt-repository -y ppa:graphics-drivers/ppa
+
+        - name: "{{ nvidia_driver_package }} 설치"
+          become: true
+          ansible.builtin.apt:
+            name: "{{ nvidia_driver_package }}"
+            update_cache: true
+
+        - name: 재부팅 (드라이버 적용)
+          become: true
+          ansible.builtin.reboot:
+            reboot_timeout: 600
+
+        - name: 재부팅 후 드라이버 재확인
+          ansible.builtin.command: nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
+          register: smi_after
+          changed_when: false
+
+        - name: GPU 확인 결과
+          ansible.builtin.debug:
+            msg: "GPU: {{ smi_after.stdout_lines[0] }}"
+
+    - name: 이미 Isaac Sim 이 설치돼 있는지 (디스크 검사 생략용)
+      ansible.builtin.stat:
+        path: "{{ workspace }}/.venv/lib/python3.11/site-packages/isaacsim"
+      register: isaacsim_dir
+
+    - name: 홈 폴더 디스크 여유 확인 ({{ min_free_gb }} GB 이상)
+      ansible.builtin.shell: df -BG --output=avail "$HOME" | tail -1 | tr -dc 0-9
+      register: free_gb
+      changed_when: false
+      failed_when: (free_gb.stdout | int) < min_free_gb
+      when: not isaacsim_dir.stat.exists
+
+    # ---------- 1. apt 패키지 (install.sh 가 sudo 를 묻지 않도록 미리 설치) ----------
+    # 이전 버전 플레이북이 만들던 .list 파일: PPA 가 .sources 형식으로 이미 있던 PC 에서
+    # Signed-By 충돌로 apt 전체가 깨진다 → 있으면 지운다.
+    - name: 충돌하는 deadsnakes .list 제거
+      become: true
+      ansible.builtin.file:
+        path: /etc/apt/sources.list.d/ppa_deadsnakes_ppa_noble.list
+        state: absent
+
+    - name: Python 3.11 을 apt 에서 받을 수 있는지 확인
+      ansible.builtin.command: apt-cache show python3.11
+      register: py311_avail
+      failed_when: false
+      changed_when: false
+
+    - name: deadsnakes PPA 추가 (python3.11 이 apt 에 없을 때만, install.sh 와 같은 방식)
+      become: true
+      ansible.builtin.command: add-apt-repository -y ppa:deadsnakes/ppa
+      when: py311_avail.rc != 0
+
+    - name: apt 패키지 설치 (Python 3.11 · git · cmake · build-essential)
+      become: true
+      ansible.builtin.apt:
+        name: "{{ apt_packages }}"
+        update_cache: true
+
+    # ---------- 2. 저장소 받기 ----------
+    - name: rl_shortcut 저장소 클론 (~/rl_shortcut)
+      ansible.builtin.git:
+        repo: "{{ repo_url }}"
+        dest: "{{ workspace }}"
+        update: false        # 이미 받은 PC 의 로컬 변경을 건드리지 않는다
+
+    # ---------- 3. 설치 스크립트 ----------
+    - name: 설치가 이미 끝났는지 빠른 확인
+      ansible.builtin.command: >-
+        {{ workspace }}/.venv/bin/python -c
+        "import importlib.metadata as m;
+        [m.version(p) for p in ('torch','isaacsim','isaaclab','rsl-rl-lib','ultralytics','rl_shortcut')]"
+      register: quick_check
+      failed_when: false
+      changed_when: false
+
+    - name: 설치 스크립트 (20~40분 — 기다리면 됩니다)
+      when: quick_check.rc | default(1) != 0
+      block:
+        - name: install.sh 실행 (PyTorch → Isaac Sim → Isaac Lab)
+          ansible.builtin.command: bash scripts/install.sh
+          args:
+            chdir: "{{ workspace }}"
+          environment: "{{ course_env }}"
+          register: install_run
+          async: 7200
+          poll: 30
+      rescue:
+        # 문서: 중간에 멈추면 같은 명령을 다시 실행하면 이어서 설치한다 → 한 번 더 시도
+        - name: install.sh 재실행 (이어서 설치)
+          ansible.builtin.command: bash scripts/install.sh
+          args:
+            chdir: "{{ workspace }}"
+          environment: "{{ course_env }}"
+          register: install_run
+          async: 7200
+          poll: 30
+
+    - name: 설치 로그 끝부분 (버전 확인 표)
+      ansible.builtin.debug:
+        msg: "{{ (install_run.stdout | default('')).split('\n')[-12:] }}"
+      when: quick_check.rc | default(1) != 0
+
+    # ---------- 4. 설치 확인 ----------
+    - name: check_install.py --headless (첫 실행은 수 분 걸립니다)
+      ansible.builtin.command: "{{ workspace }}/.venv/bin/python scripts/check_install.py --headless"
+      args:
+        chdir: "{{ workspace }}"
+      environment: "{{ course_env }}"
+      register: verify
+      async: 3600
+      poll: 30
+      failed_when: "'import OK' not in verify.stdout or 'physics:' not in verify.stdout"
+      when: accept_nvidia_eula | bool
+
+    - name: 확인 결과 (import OK · physics 줄이 나오면 준비 끝)
+      ansible.builtin.debug:
+        msg: "{{ (verify.stdout_lines | default(['(check 모드: 실행 안 함)']))[-10:] }}"
+      when: accept_nvidia_eula | bool
+
+    - name: EULA 자동 동의를 끈 경우 안내
+      ansible.builtin.debug:
+        msg: >-
+          accept_nvidia_eula=false 라서 설치 확인을 건너뛰었습니다. 각 PC 에서
+          cd ~/rl_shortcut && source scripts/env.sh &&
+          python scripts/check_install.py --headless 를 실행하고 EULA 에 Yes 로 답하세요.
+      when: not (accept_nvidia_eula | bool)
