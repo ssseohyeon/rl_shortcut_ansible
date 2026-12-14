@@ -202,9 +202,14 @@
       failed_when: "'import OK' not in verify.stdout or 'physics:' not in verify.stdout"
       when: accept_nvidia_eula | bool
 
-    - name: 확인 결과 (import OK · physics 줄이 나오면 준비 끝)
+    # Isaac Sim 이 import OK 뒤에 GPU 진단표를 길게 찍어서, 마지막 줄만 보여주면
+    # 성공해도 실패처럼 보인다 → 핵심 줄(버전·GPU·import OK·physics)만 골라 보여준다.
+    - name: 확인 결과 (아래에 import OK · physics 줄이 보이면 준비 끝)
       ansible.builtin.debug:
-        msg: "{{ (verify.stdout_lines | default(['(check 모드: 실행 안 함)']))[-10:] }}"
+        msg: >-
+          {{ verify.stdout_lines | default(['(check 모드: 실행 안 함)'])
+             | select('search', 'import OK|physics:|cuda (True|False)|^(torch|isaacsim|isaaclab|rsl-rl-lib)\s')
+             | list }}
       when: accept_nvidia_eula | bool
 
     - name: EULA 자동 동의를 끈 경우 안내
