@@ -179,6 +179,17 @@
         msg: "{{ (install_run.stdout | default('')).split('\n')[-12:] }}"
       when: quick_check.rc | default(1) != 0
 
+    # 제주학회 점검(2026-12)에서 발견: install.sh 가 joblib 을 빠뜨림 —
+    # 10차시 G1 심화의 tools/convert_motion.py 가 일부 데이터셋(lafan1·kungfu)을 읽을 때 사용.
+    # 상류(rl_shortcut) 수정 전까지 여기서 보완한다. 상류에 추가되면 이 태스크는 저절로 no-op.
+    - name: joblib 설치 (install.sh 누락 보완 — convert_motion.py 용)
+      ansible.builtin.command: >-
+        {{ workspace }}/.venv/bin/pip install --no-deps joblib==1.6.0
+      environment:
+        PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      register: joblib_install
+      changed_when: "'Successfully installed' in joblib_install.stdout"
+
     # ---------- 4. 설치 확인 ----------
     - name: check_install.py --headless (첫 실행은 수 분 걸립니다)
       ansible.builtin.command: "{{ workspace }}/.venv/bin/python scripts/check_install.py --headless"
